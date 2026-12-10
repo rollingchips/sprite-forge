@@ -58,8 +58,10 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import forge_core  # noqa: E402  (this skill's vendored copy)
+import forge_palette  # noqa: E402
 import forge_views  # noqa: E402
 import forge_matte  # noqa: E402
+import checks as finish_checks  # noqa: E402
 import colour_lock  # noqa: E402  (sibling: master colours for the colour gate)
 import prepare_i2v_input as prep  # noqa: E402  (sibling: opaque-master keying, stance anchor, prompt lint)
 import register_clip  # noqa: E402  (sibling: job geometry, the master as placed in the video)
@@ -91,6 +93,8 @@ DEFAULT_ACTIONS = ("idle", "walk", "run", "attack", "jump", "hurt")
 VIEWS = forge_views.VIEW_CHOICES
 FINISHES = ("hd", "pixel", "hibit")
 PALETTED = ("pixel", "hibit")                # finishes that write one palette, binary alpha, nearest sampling
+FINISH_GATE_FIXES = {"canvas-fit": "edge", "finish": "registration", "grid": "edge", "palette": "colour",
+                     "foot-anchor": "feet", "cross-direction-height": "area", "part-region": "extra"}
 TARGET_HEIGHT = {"hd": 256, "pixel": 80, "hibit": 80}   # finished body height in px for a hero
 FINISH_STYLE = {"hd": "HD hand-drawn 2D game-art", "pixel": "16-bit pixel-art",
                 "hibit": "clean flat lineless cel-shaded 2D game-art"}   # the 'keep the exact <style> look' words
@@ -1440,7 +1444,9 @@ def cmd_plan(args: argparse.Namespace) -> dict:
             raise ValueError(f"every view must share one key colour; {view} uses {masters[view].key}, the master "
                              f"{master.key}")
     finish = args.finish or master.finish
-    target = args.target_height or forge_core.round_half_up(TARGET_HEIGHT[finish] * CLASS_HEIGHT.get(master.klass, 1.0))
+    default_height = 56 if args.strict_canvas else forge_core.round_half_up(
+        TARGET_HEIGHT[finish] * CLASS_HEIGHT.get(master.klass, 1.0))
+    target = args.target_height or default_height
     if target < 8:
         raise ValueError("--target-height must be at least 8 px")
     if args.frame_ms is not None and args.fps is not None:
@@ -1478,6 +1484,14 @@ def cmd_plan(args: argparse.Namespace) -> dict:
         if not match or min(int(match.group(1)), int(match.group(2))) < 4:
             raise ValueError(f"--canvas must be WIDTHxHEIGHT such as 48x64, got {args.canvas!r}")
         canvas = [int(match.group(1)), int(match.group(2))]
+    if args.strict_canvas:
+        if finish != "pixel" or not args.palette:
+            raise ValueError("--strict-canvas needs --finish pixel and a fixed --palette")
+        if canvas is not None and tuple(canvas) != finish_checks.CANVAS:
+            raise ValueError("the strict pixel set needs a 64x64 canvas")
+        canvas = list(finish_checks.CANVAS)
+    if args.region_mask and not args.strict_canvas:
+        raise ValueError("--region-mask needs --strict-canvas")
     canvas_anchor = None
     if args.canvas_anchor:
         match = re.fullmatch(r"\s*(\d+)\s*,\s*(\d+)\s*", args.canvas_anchor)
@@ -1505,6 +1519,16 @@ def cmd_plan(args: argparse.Namespace) -> dict:
             target_path = stage / "master" / ("palette" + source.suffix.lower())
             shutil.copyfile(source, target_path)
             palette = forge_core.file_ref(target_path, stage)
+            if args.strict_canvas:
+                _fixed_palette(target_path)
+        region = None
+        if args.region_mask:
+            target_path = stage / "master" / "region-mask.png"
+            with Image.open(args.region_mask) as image:
+                if image.size != finish_checks.CANVAS:
+                    raise ValueError("--region-mask must be 64x64 px")
+                image.save(target_path)
+            region = forge_core.file_ref(target_path, stage)
         matte_profile = None
         if args.matte_profile:   # one keying for every clip of the character (video2dsprite.py --matte-profile)
             source = Path(args.matte_profile)
@@ -1541,6 +1565,10 @@ def cmd_plan(args: argparse.Namespace) -> dict:
             "gatefix": library.gatefix,
             "actions": [],
         }
+        if args.strict_canvas:
+            plan["finish"]["strictCanvas"] = True
+        if region is not None:
+            plan["finish"]["regionMask"] = region
         for view, action in entries_spec:
             preset = ACTION_PRESETS[action]
             item = masters[view]
@@ -1779,6 +1807,14 @@ def _find_clip(media: Path) -> Path | None:
     return clips[0] if clips else None
 
 
+def _fixed_palette(path: Path) -> None:
+    palette = forge_palette.read_palette(path)
+    if palette.transparent_index is None:
+        raise ValueError("the fixed palette needs opaque colours and a transparent index")
+    if len(palette) == 1 and palette.transparent_index == 0:
+        raise ValueError("the fixed palette needs at least one opaque colour")
+
+
 class SetRunner:
     """set_plan.json + set_state.json: every verb after plan works through this."""
 
@@ -1930,6 +1966,8 @@ class SetRunner:
                 "usableWindow": qc.get("usableWindow"), "fixesUsed": record.get("fixes", []),
                 "fixNext": record.get("fixNext", []), "route": record.get("route"),
                 "prompt": record.get("prompt"), "clip": record.get("clip"), "message": record.get("message")}
+        if "postFinishChecks" in record:
+            line["postFinishChecks"] = record["postFinishChecks"]
         with open(self.root / TAKES_FILE, "a", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps(_scrub(line), ensure_ascii=False, allow_nan=False) + "\n")
         record["logged"] = True
@@ -2348,8 +2386,8 @@ class SetRunner:
         return "loop" if self.entries[ident]["kind"] == "loop" else "motion"
 
     def evaluate(self, ident: str, record: dict, max_takes: int) -> None:
-        """Key the take, run the gates, then register and cut it; a failure rejects the take, adds the mapped
-        fix clauses to the next prompt and, once the round is spent, keeps the best take's usable window."""
+        """Key, register and cut a take, then finish it early for strict plans. A failed gate adds
+        prompt fixes for the next take. When the round is spent, try the best remaining usable window."""
         st = self.astate(ident)
         step = "keyed"
         try:
@@ -2363,6 +2401,9 @@ class SetRunner:
                 self.stage(record, "motion", lambda out: self.run_motion(ident, record, out, "", None))
                 if self.needs_timed(ident, record, ""):
                     self.stage(record, "timed", lambda out: self.run_timed(ident, record, out, ""))
+                if self.plan["finish"].get("strictCanvas"):
+                    step = "finished"
+                    self.finish_take(ident, record, "")
                 record.update(status="kept", failures=[], reasons=[])
                 if record["round"] == st["round"]:
                     st["chosen"] = {"take": record["take"], "reason": "first take that passed every gate",
@@ -2374,10 +2415,15 @@ class SetRunner:
             else:
                 record.update(status="rejected", failures=list(qc["failures"]), reasons=list(qc["reasons"]))
         except (ToolFailure, ValueError) as failure:
-            gate = self.classify(ident, step, failure)
-            message = failure.message if isinstance(failure, ToolFailure) else str(failure)
-            label = failure.tool if isinstance(failure, ToolFailure) else step
-            record.update(status="rejected", failures=[gate], reasons=[_ascii(f"{gate}: {label}: {message}")[:600]])
+            if step == "finished":
+                failed = [check for check in record["postFinishChecks"]["full"] if not check["pass"]]
+                record.update(status="rejected", failures=[check["name"] for check in failed],
+                              reasons=[f"{check['name']}: {check['detail']}" for check in failed])
+            else:
+                gate = self.classify(ident, step, failure)
+                message = failure.message if isinstance(failure, ToolFailure) else str(failure)
+                label = failure.tool if isinstance(failure, ToolFailure) else step
+                record.update(status="rejected", failures=[gate], reasons=[_ascii(f"{gate}: {label}: {message}")[:600]])
         if record["status"] == "rejected":
             self.add_fixes(ident, record)
         self.log_take(ident, record)
@@ -2394,7 +2440,7 @@ class SetRunner:
         st = self.astate(ident)
         wanted = []
         for gate in record.get("failures", []):
-            wanted += self.plan["gatefix"].get(gate, [])
+            wanted += self.plan["gatefix"].get(gate, self.plan["gatefix"].get(FINISH_GATE_FIXES.get(gate), []))
         if moves_feet(self.entries[ident]):   # a walk, run or jump never gets "feet stay planted"
             wanted = [MOVING_FEET_CLAUSE if clause in PLANTED_CLAUSES else clause for clause in wanted]
         present = {fix["id"] for fix in st["fixes"]}
@@ -2424,6 +2470,8 @@ class SetRunner:
             tag = f"-w{window[0]}-{window[1]}"
             try:
                 self.cut(ident, record, tag, window)
+                if self.plan["finish"].get("strictCanvas"):
+                    self.finish_take(ident, record, tag)
             except (ToolFailure, ValueError) as failure:
                 record.setdefault("windowErrors", []).append(_ascii(str(failure))[:300])
                 self.save()
@@ -2432,11 +2480,13 @@ class SetRunner:
                             "reason": f"best of {decided} failed takes: kept its usable frames {window[0]}-"
                                       f"{window[1] - 1} ({', '.join(record.get('failures', []))} logged)"}
             st["status"], st["message"] = "chosen", None
+            line = {"schema": TAKE_SCHEMA, "at": _now(), "action": ident,
+                    "take": record["take"], "round": st["round"], "status": "best-window",
+                    "usableWindow": window, "failures": record.get("failures", []), "reasons": record.get("reasons", [])}
+            if "postFinishChecks" in record:
+                line["postFinishChecks"] = record["postFinishChecks"]
             with open(self.root / TAKES_FILE, "a", encoding="utf-8", newline="\n") as stream:
-                stream.write(json.dumps(_scrub({"schema": TAKE_SCHEMA, "at": _now(), "action": ident,
-                                                "take": record["take"], "round": st["round"], "status": "best-window",
-                                                "usableWindow": window, "failures": record.get("failures", []),
-                                                "reasons": record.get("reasons", [])}), ensure_ascii=False) + "\n")
+                stream.write(json.dumps(_scrub(line), ensure_ascii=False) + "\n")
             self.save()
             return
         st["status"] = "failed"
@@ -2507,6 +2557,8 @@ class SetRunner:
                     self.notes.append(f"{ident}: the job master has no transparency; finished without the colour lock")
         script, name = resolve_finisher()
         if script is None:
+            if finish.get("strictCanvas"):
+                raise ValueError("strict pixel sets need a finisher that supports --strict-canvas")
             summary = standin_finish(finish["mode"], frames, out, int(finish["targetHeight"]), scale_ref,
                                      palette or shared, colours=int(finish.get("colors") or 32))
         else:
@@ -2525,6 +2577,8 @@ class SetRunner:
                 args += ["--canvas", "{}x{}".format(*finish["canvas"])]
                 if finish.get("canvasAnchor"):
                     args += ["--canvas-anchor", "{},{}".format(*finish["canvasAnchor"])]
+            if finish.get("strictCanvas"):
+                args.append("--strict-canvas")
             if lock is not None:
                 args += ["--colour-lock", lock]
             if self.entries[ident]["kind"] == "oneshot":
@@ -2554,6 +2608,41 @@ class SetRunner:
                 "anchor": [float(anchor[0]), float(anchor[1])], "scale": summary.get("scale"),
                 "scaleRef": self.rel(reference) if reference else None,
                 "scaleRefFrom": self.rel(scale_ref) if scale_ref else None}
+
+    def finish_take(self, ident: str, record: dict, tag: str) -> None:
+        """Finish a take or usable window, and require its strict checks before it can be used."""
+        finish = self.plan["finish"]
+        if not finish.get("strictCanvas"):
+            self.stage(record, "finished" + tag, lambda out: self.run_finish(ident, record, out, tag))
+            return
+        try:
+            stage = self.stage(record, "finished" + tag, lambda out: self.run_finish(ident, record, out, tag))
+            peers = {}
+            entry = self.entries[ident]
+            for other, peer in self.entries.items():
+                if peer["action"] != entry["action"] or peer["view"] == entry["view"]:
+                    continue
+                chosen = self.astate(other).get("chosen")
+                if not chosen:
+                    continue
+                peer_take = self.take(other, chosen["take"])
+                finished = peer_take["stages"].get("finished" + chosen.get("tag", ""))
+                if finished:
+                    files = _pngs(self.root / finished["framesDir"])
+                    if files:
+                        peers[peer["view"]] = files[0]
+            region = finish.get("regionMask")
+            results = finish_checks.check_frames(
+                _pngs(self.root / stage["framesDir"]), palette=self.root / finish["palette"]["path"],
+                anchor=stage["anchor"], peers=peers, region=self.root / region["path"] if region else None)
+        except (ToolFailure, OSError, ValueError) as failure:
+            is_misfit = isinstance(failure, ToolFailure) and failure.code == 4 and "canvas-fit:" in failure.message
+            results = [{"name": "canvas-fit" if is_misfit else "finish", "pass": False,
+                        "detail": _ascii(str(failure))[:600]}]
+        record.setdefault("postFinishChecks", {})[tag or "full"] = results
+        failed = [f"{check['name']}: {check['detail']}" for check in results if not check["pass"]]
+        if failed:
+            raise ValueError("; ".join(failed))
 
     def run_rebind(self, ident: str, record: dict, out: Path, tag: str) -> dict:
         stages = record["stages"]
@@ -2698,7 +2787,7 @@ class SetRunner:
                 self.run_qc(ident, record)
             self.cut(ident, record, tag, window)
             self.progress("finish", None, None, f"{label}: finish_frames.py {self.plan['finish']['mode']}")
-            self.stage(record, "finished" + tag, lambda out: self.run_finish(ident, record, out, tag))
+            self.finish_take(ident, record, tag)
             self.stage(record, "selection" + tag, lambda out: self.run_rebind(ident, record, out, tag))
             package_stage = "package" + tag
             self.progress("package", None, None, f"{label}: engine_export.py package")
@@ -2753,6 +2842,17 @@ class SetRunner:
     def run(self, only: Sequence[str] | None, *, max_takes: int, jobs: int, stagger: float, media_cli: str | None,
             timeout: float) -> tuple[dict, int]:
         self.check_masters()
+        finish = self.plan["finish"]
+        if finish.get("strictCanvas"):
+            if (finish["mode"] != "pixel" or finish.get("canvas") != list(finish_checks.CANVAS)
+                    or not finish.get("palette")):
+                raise ValueError("strict pixel sets need pixel finish, a 64x64 canvas and a fixed palette")
+            for asset in (finish["palette"], finish.get("regionMask")):
+                if asset:
+                    path = self.root / asset["path"]
+                    if not path.is_file() or forge_core.sha256_file(path) != asset["sha256"]:
+                        raise ValueError(f"{asset['path']} is missing or changed since the plan")
+            _fixed_palette(self.root / finish["palette"]["path"])
         if self.state["plan"].get("sha256") != self.plan_sha:
             self.notes.append(f"{PLAN_FILE} changed since the last run; later takes use the edited plan")
             self.state["plan"]["sha256"] = self.plan_sha
@@ -3250,6 +3350,8 @@ def build_report(runner: SetRunner) -> dict:
                                  "usableWindow": qc.get("usableWindow"),
                                  "usableFrames": qc.get("usableFrames"), "frames": qc.get("frames"),
                                  "motion": qc.get("motion")} if qc else None})
+            if "postFinishChecks" in record:
+                takes[-1]["postFinishChecks"] = record["postFinishChecks"]
         chosen, output = st.get("chosen"), st.get("output") or {}
         loop = timing = outputs = finish = None
         if chosen:
@@ -3365,7 +3467,8 @@ def build_parser() -> argparse.ArgumentParser:
                                                        "art from flat lineless art); default: the master's finish, "
                                                        "else hd")
     pl.add_argument("--target-height", type=_positive_int(8, 4096),
-                    help="finished body height in px (default hd 256, pixel and hibit 80; a boss twice that)")
+                    help="finished body height in px (strict canvas 56, otherwise hd 256 or pixel/hibit 80 "
+                         "scaled by character class)")
     pl.add_argument("--fps",
                     help="playback rate of the finished frames: 1-60, fractions allowed (12.5 or 25/2); default: the "
                          "clip's own rate for hd, 12 for pixel and hibit")
@@ -3379,6 +3482,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "from the sprite), #RRGGBB, selective, dark or none (finish_frames.py --outline)")
     pl.add_argument("--canvas", help="fixed cell WIDTHxHEIGHT for every finished frame, such as 48x64")
     pl.add_argument("--canvas-anchor", help="X,Y of the anchor inside the --canvas cell")
+    pl.add_argument("--strict-canvas", action="store_true",
+                    help="use 64x64 pixel finish with a fixed --palette and gate retakes on the finished frames")
+    pl.add_argument("--region-mask", help="64x64 part mask for strict finish (nonzero alpha or grayscale allows pixels)")
     pl.add_argument("--no-colour-lock", action="store_true",
                     help="do not lock the finished colours to the master (finish_frames.py --colour-lock, on by "
                          "default for hd and pixel sets; hibit never locks)")
