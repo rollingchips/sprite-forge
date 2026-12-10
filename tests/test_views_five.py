@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from forge_testutils import assert_valid_contract, load_script, require_ffmpeg
-from test_sprite_set import cli, fake, fake_env, log_lines, ss, write_master
+from forge_testutils import assert_valid_contract, load_script, require_ffmpeg, run_cli
+from test_sprite_set import SPRITE_SET, cli, fake, fake_env, log_lines, ss, write_master
 
 
 @pytest.mark.ffmpeg
@@ -15,8 +15,10 @@ def test_five_views_plan_and_run(ss, fake, tmp_path):
                for view in views}
     out = tmp_path / "set"
     overrides = [arg for view in views if view != "E" for arg in ("--view-master", f"{view}={masters[view]}")]
+    # Keep one full provider-to-package pass per view with a small PNG package.
     result, summary = cli("plan", "--master", masters["E"], "--output-dir", out, "--actions", "idle",
-                          "--views", ",".join(views), *overrides)
+                          "--views", ",".join(views), "--formats", "png", "--target-height", 48,
+                          "--max-takes", 1, *overrides)
     assert result.returncode == 0, result.stderr
     assert summary["actions"] == [f"{view}-idle" for view in views]
     path = out / "set_plan.json"
@@ -28,8 +30,10 @@ def test_five_views_plan_and_run(ss, fake, tmp_path):
         assert record["png"]["path"] == f"master/{view}/master.png"
     assert "three-quarter front view facing down-right" in plan["actions"][1]["prompt"]
     assert "three-quarter rear view facing up-right" in plan["actions"][3]["prompt"]
-    result, summary = cli("run", "--plan", path, "--stagger", 0, env=fake_env(fake, tmp_path))
+    result = run_cli([SPRITE_SET, "run", "--plan", path, "--stagger", "0"],
+                     env=fake_env(fake, tmp_path, OPENBLAS_NUM_THREADS=1), timeout=120)
     assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout.splitlines()[-1])
     assert summary["status"] == "complete"
     assert set(summary["actions"]) == {f"{view}-idle" for view in views}
     assert len(log_lines(tmp_path / "fake-media-calls")) == 5
