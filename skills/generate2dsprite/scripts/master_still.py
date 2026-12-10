@@ -51,6 +51,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import forge_core  # noqa: E402  (this skill's vendored copy)
+import forge_views  # noqa: E402
 import forge_matte  # noqa: E402
 
 TOOL_NAME = "master_still"
@@ -73,7 +74,7 @@ MAX_TAKES = 8
 DEFAULT_TIMEOUT_S = 1800.0
 ORDINALS = ("FIRST", "SECOND", "THIRD", "FOURTH", "FIFTH", "SIXTH", "SEVENTH", "EIGHTH")
 
-FACINGS = ("left", "right", "front", "back", "none")
+FACINGS = (*forge_views.VIEW_CHOICES, "left", "right", "none")
 FINISHES = ("hd", "pixel", "hibit")
 PRONOUNS = {"he": "his", "she": "her", "it": "its", "they": "their"}
 MATTES = ("soft", "dominance", "hard")
@@ -381,6 +382,11 @@ def _normalise_ref(ref: dict[str, Any], field: str, *, attach: bool, warnings: l
     return out
 
 
+def facing_label(value: str) -> str:
+    text = value.strip().lower()
+    return text if text in ("left", "right", "none") else forge_views.view_label(text)
+
+
 def normalise_spec(raw: dict[str, Any], *, attach: bool) -> tuple[dict[str, Any], list[str]]:
     """Validate a merged spec and fill the defaults. ``attach``: references must exist (they are sent)."""
     warnings: list[str] = []
@@ -394,15 +400,18 @@ def normalise_spec(raw: dict[str, Any], *, attach: bool) -> tuple[dict[str, Any]
     finish = str(raw.get("finish") or "hd").strip().lower()
     if finish not in FINISHES:
         raise ValueError(f"finish must be hd, pixel or hibit; got {finish!r}.")
-    facing = str(raw.get("facing") or ("none" if klass == "prop" else "right")).strip().lower()
+    view = clean_text(raw.get("view"), "view")
+    named_view = forge_views.view_label(forge_views.reject_runtime_mirror(view)) if view else None
+    default_facing = named_view if named_view in forge_views.VIEW_CHOICES else ("none" if klass == "prop" else "right")
+    facing = facing_label(str(raw.get("facing") or default_facing))
     if facing not in FACINGS:
         raise ValueError(f"facing must be one of {', '.join(FACINGS)}; got {facing!r}.")
     pronoun = str(raw.get("pronoun") or "they").strip().lower()
     if pronoun not in PRONOUNS:
         raise ValueError(f"pronoun must be one of {', '.join(PRONOUNS)}; got {pronoun!r}.")
     spec: dict[str, Any] = {"name": name.strip(), "class": klass, "finish": finish, "facing": facing,
-                            "key": normalise_key(raw.get("key") or DEFAULT_KEY), "pronoun": pronoun}
-    for field in ("subject", "identity", "pose", "recap", "facing_parts", "view", "genre", "allowed_text",
+                            "key": normalise_key(raw.get("key") or DEFAULT_KEY), "pronoun": pronoun, "view": view}
+    for field in ("subject", "identity", "pose", "recap", "facing_parts", "genre", "allowed_text",
                   "opaque_parts", "extra"):
         spec[field] = clean_text(raw.get(field), field)
     if not spec["subject"]:
@@ -463,11 +472,18 @@ def identity_recap(spec: dict[str, Any]) -> str:
 
 def default_view(spec: dict[str, Any]) -> str:
     if spec.get("view"):
-        return spec["view"]
-    if spec["class"] == "prop":
+        label = spec["view"]
+        view = forge_views.DRAWN_VIEWS.get(forge_views.view_direction(label))
+        return view.camera if view else label
+    facing = spec["facing"]
+    if spec["class"] == "prop" and facing not in (*forge_views.DRAWN_VIEWS, "side"):
         return "three-quarter view"
-    return {"left": "side view (profile to three-quarter)", "right": "side view (profile to three-quarter)",
-            "front": "front view", "back": "back view", "none": "three-quarter view"}[spec["facing"]]
+    view = forge_views.DRAWN_VIEWS.get(forge_views.view_direction(facing))
+    if view:
+        return view.camera
+    if facing == "none":
+        return "three-quarter view"
+    return "side view (profile to three-quarter)"
 
 
 def facing_clause(spec: dict[str, Any]) -> str:
@@ -476,14 +492,21 @@ def facing_clause(spec: dict[str, Any]) -> str:
     facing = spec["facing"]
     parts = spec.get("facing_parts") or ("front" if spec["class"] == "prop" else "face, gaze and chest")
     verb = "turn" if ("," in parts or " and " in parts) else "turns"
+    direction = forge_views.view_direction(facing)
+    if direction in ("SE", "NE"):
+        view = forge_views.DRAWN_VIEWS[direction]
+        return (f"clearly FACING {view.facing.upper()}: {pos} {parts} {verb} {view.toward}; "
+                f"{pos} back is toward {view.away}.")
+    if direction == "E":
+        facing = "right"
     if facing in ("left", "right"):
         side, other = facing.upper(), "RIGHT" if facing == "left" else "LEFT"
         return (f"clearly FACING {side}: {pos} {parts} {verb} toward the {side} edge of the image; forward is "
                 f"{side} and {pos} back is toward the {other} edge.")
-    if facing == "front":
+    if direction == "S":
         return (f"clearly FACING THE VIEWER: {pos} {parts} {verb} straight toward the viewer; forward is out of the "
                 f"picture and {pos} back is never visible.")
-    if facing == "back":
+    if direction == "N":
         return (f"clearly FACING AWAY from the viewer: {pos} back and the back of {pos} head turn toward the "
                 f"viewer; forward is into the picture and {pos} face is not visible.")
     return ""
@@ -491,8 +514,12 @@ def facing_clause(spec: dict[str, Any]) -> str:
 
 def view_and_facing(spec: dict[str, Any]) -> str:
     view = default_view(spec)
-    return {"left": f"{view}, facing LEFT", "right": f"{view}, facing RIGHT", "front": f"{view}, facing the viewer",
-            "back": f"{view}, facing away from the viewer", "none": view}[spec["facing"]]
+    facing = spec["facing"]
+    drawn = forge_views.DRAWN_VIEWS.get(forge_views.view_direction(facing))
+    if drawn:
+        separator = " " if facing in ("SE", "NE") else ", "
+        return f"{view}{separator}facing {drawn.facing}"
+    return {"left": f"{view}, facing LEFT", "right": f"{view}, facing RIGHT", "none": view}[facing]
 
 
 def ban_sentence(spec: dict[str, Any]) -> str:
@@ -537,7 +564,8 @@ def reference_paragraph(spec: dict[str, Any]) -> str | None:
 
 def subject_paragraph(spec: dict[str, Any]) -> str:
     clause = facing_clause(spec)
-    head = f"Subject: {strip_period(spec['subject'])}, {default_view(spec)}"
+    view = view_and_facing(spec) if spec["facing"] in ("SE", "NE") else default_view(spec)
+    head = f"Subject: {strip_period(spec['subject'])}, {view}"
     text = f"{head}, {clause}" if clause else f"{head}."
     text += f" {capitalised(spec['identity'])}"
     if spec.get("pose"):
@@ -1361,7 +1389,7 @@ def cmd_pad(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     klass = (args.klass or base.get("class") or "hero").strip().lower()
     if klass not in CLASSES:
         raise ValueError(f"class must be one of {', '.join(CLASSES)}; got {klass!r}.")
-    facing = (args.facing or base.get("facing") or "none").strip().lower()
+    facing = facing_label(args.facing or base.get("facing") or "none")
     if facing not in FACINGS:
         raise ValueError(f"facing must be one of {', '.join(FACINGS)}; got {facing!r}.")
     key_hex = normalise_key(args.key or base.get("key") or DEFAULT_KEY)
@@ -1520,10 +1548,10 @@ def add_spec_arguments(parser: argparse.ArgumentParser, *, with_spec_file: bool 
     group.add_argument("--pose", help="stance or pose of the still (optional)")
     group.add_argument("--recap", help="identity recap reused verbatim by motion prompts: a noun phrase that reads "
                                        "after 'The same' (default: subject (identity))")
-    group.add_argument("--facing", choices=FACINGS, help="left, right, front, back or none (default right; props none)")
+    group.add_argument("--facing", type=facing_label, choices=FACINGS, help="drawn view or facing (default right; props none)")
     group.add_argument("--facing-parts", help="parts named in the facing sentence (default 'face, gaze and chest'; "
                                               "props 'front')")
-    group.add_argument("--view", help="camera view words (default by facing, e.g. 'side view (profile to "
+    group.add_argument("--view", help="drawn view or custom camera view words (default by facing, e.g. 'side view (profile to "
                                       "three-quarter)')")
     group.add_argument("--class", dest="klass", choices=sorted(CLASSES),
                        help="framing preset: hero, mob, boss or prop (default hero)")
@@ -1639,7 +1667,7 @@ def build_parser() -> argparse.ArgumentParser:
     still.add_argument("--take", type=positive_int, help="with --run: pad this take")
     still.add_argument("--spec", help="spec JSON: class, facing and key come from it")
     still.add_argument("--class", dest="klass", choices=sorted(CLASSES), help="framing preset (default hero)")
-    still.add_argument("--facing", choices=FACINGS, help="left or right moves a mob's body behind centre "
+    still.add_argument("--facing", type=facing_label, choices=FACINGS, help="left or right moves a mob's body behind centre "
                                                         "(default none)")
     still.add_argument("--key", type=key_arg, help="key colour of the still (default #FF00FF)")
     add_pad_arguments(pd)

@@ -2,6 +2,14 @@
   "description": "Canonical shared files and the byte-identical copies each skill ships (skills never import across skill folders). Edit only the canonical, then run python tools/vendor_sync.py --write followed by --check. A canonical whose owning module has not landed yet is skipped unless FORGE_VENDOR_STRICT=1. Paths are relative to the repository root.",
   "files": [
     {
+      "canonical": "shared/forge_views.py",
+      "owner": "sprite views",
+      "targets": [
+        "skills/generate2dsprite/scripts/forge_views.py",
+        "skills/video2dsprite/scripts/forge_views.py"
+      ]
+    },
+    {
       "canonical": "shared/forge_core.py",
       "owner": "A1-forge-core",
       "targets": [

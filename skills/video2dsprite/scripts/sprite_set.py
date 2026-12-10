@@ -58,6 +58,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import forge_core  # noqa: E402  (this skill's vendored copy)
+import forge_views  # noqa: E402
 import forge_matte  # noqa: E402
 import colour_lock  # noqa: E402  (sibling: master colours for the colour gate)
 import prepare_i2v_input as prep  # noqa: E402  (sibling: opaque-master keying, stance anchor, prompt lint)
@@ -87,7 +88,7 @@ FINISH_ENV = "FORGE_FINISH_FRAMES"           # 'standin' forces the private stan
 EXIT_NO_ROUTE = 3
 TOOL_TIMEOUT = 1800.0
 DEFAULT_ACTIONS = ("idle", "walk", "run", "attack", "jump", "hurt")
-VIEWS = ("side", "front", "back")
+VIEWS = forge_views.VIEW_CHOICES
 FINISHES = ("hd", "pixel", "hibit")
 PALETTED = ("pixel", "hibit")                # finishes that write one palette, binary alpha, nearest sampling
 TARGET_HEIGHT = {"hd": 256, "pixel": 80, "hibit": 80}   # finished body height in px for a hero
@@ -447,11 +448,15 @@ def fill(text: str, words: dict[str, str]) -> str:
 
 
 def prompt_words(facing: str, key: str, style: str, pronoun: str, action: str) -> dict[str, str]:
-    lock = {"left": "LEFT", "right": "RIGHT", "front": "the viewer", "back": "away from the viewer"}[facing]
-    toward = {"left": "to the LEFT", "right": "to the RIGHT", "front": "toward the viewer",
-              "back": "away from the viewer"}[facing]
-    away = {"left": "to the RIGHT", "right": "to the LEFT", "front": "away from the viewer",
-            "back": "toward the viewer"}[facing]
+    direction = forge_views.view_direction(facing)
+    if direction in forge_views.DRAWN_VIEWS:
+        view = forge_views.DRAWN_VIEWS[direction]
+        lock, toward, away = view.facing, view.toward, view.away
+    else:
+        lock, toward, away = {
+            "left": ("LEFT", "to the LEFT", "to the RIGHT"),
+            "right": ("RIGHT", "to the RIGHT", "to the LEFT"),
+        }[facing]
     return {"facing": lock, "toward": toward, "away": away, "pos": pronoun, "key": key_words(key)[0],
             "style": style, "action": action}
 
@@ -490,7 +495,10 @@ def build_prompt(entry: dict, plan: dict, fixes: Sequence[str]) -> str:
         planted = {" ".join(str(plan.get("clauses", {}).get(clause, "")).split()).lower() for clause in PLANTED_CLAUSES}
         planted.discard("")
         fixes = [fix for fix in fixes if " ".join(str(fix).split()).lower() not in planted]
-    parts = [f"The same {identity_phrase(master['identityRecap'])}, facing {words['facing']} the entire time and "
+    direction = forge_views.view_direction(entry["view"])
+    orientation = (f"in a {forge_views.DRAWN_VIEWS[direction].words}" if direction in ("SE", "NE")
+                   else f"facing {words['facing']}")
+    parts = [f"The same {identity_phrase(master['identityRecap'])}, {orientation} the entire time and "
              f"never turning around, {fill(entry['motion'], words).strip()}"]
     if entry["returnsToRest"]:
         parts.append("The clip starts AND ends in exactly the same pose as the still.")
@@ -564,9 +572,12 @@ def _parse_facing(value: Any) -> str:
     aliases = {"l": "left", "r": "right", "screen left": "left", "screen right": "right", "viewer": "front",
                "toward the viewer": "front", "away": "back", "away from the viewer": "back"}
     text = aliases.get(text, text)
-    if text not in ("left", "right", "front", "back"):
-        raise ValueError(f"master.json facing must be left, right, front or back; got {value!r}")
-    return text
+    if text in ("left", "right", "front", "back"):
+        return text
+    direction = forge_views.view_direction(text)
+    if direction not in forge_views.DRAWN_VIEWS:
+        raise ValueError(f"master.json facing must be one of {', '.join(VIEWS)}, left, right; got {value!r}")
+    return direction
 
 
 def _parse_size(value: Any) -> tuple[int, int] | None:
@@ -1334,7 +1345,7 @@ def default_gates(action: str, preset: ActionPreset, klass: str, view: str) -> d
         gates["feet"]["mode"] = "start-end"
     if klass in HOVER_CLASSES:
         gates["feet"]["max"] = max(gates["feet"]["max"], 0.08)
-    if view in ("front", "back"):
+    if forge_views.view_direction(view) in ("S", "N"):
         gates["turn"]["enabled"] = False
     if preset.kind == "loop" or not preset.returns_to_rest:
         gates["endPose"]["enabled"] = False
@@ -1382,10 +1393,10 @@ def _parse_view_masters(values: Sequence[str]) -> dict[str, Path]:
     found = {}
     for value in values or []:
         view, sep, path = str(value).partition("=")
-        view = view.strip().lower()
+        view = forge_views.view_label(view)
         if not sep or view not in VIEWS or not path.strip():
             raise ValueError(f"--view-master needs VIEW=master.json with VIEW one of {', '.join(VIEWS)}; got {value!r}")
-        found[view] = Path(path.strip())
+        found[forge_views.view_direction(view)] = Path(path.strip())
     return found
 
 
@@ -1407,14 +1418,22 @@ def cmd_plan(args: argparse.Namespace) -> dict:
     master = load_master(Path(args.master))
     library = load_library(Path(args.library) if args.library else LIBRARY_FILE)
     actions = _parse_list(args.actions, tuple(ACTION_PRESETS), "--actions")
-    views = _parse_list(args.views, VIEWS, "--views")
+    labels = [forge_views.view_label(item) for item in args.views.split(",") if item.strip()]
+    if not labels or any(label not in VIEWS for label in labels):
+        raise ValueError(f"--views takes a comma list of {', '.join(VIEWS)}; got {args.views!r}")
+    views_by_direction = {}
+    for label in labels:
+        views_by_direction.setdefault(forge_views.view_direction(label), label)
+    views = list(views_by_direction.values())
+    ref_view = views_by_direction.get("E", views[0])
     extra_masters = _parse_view_masters(args.view_master)
     masters: dict[str, Master] = {}
     for view in views:
-        if view in extra_masters:
-            masters[view] = load_master(extra_masters[view])
-        elif view == "side" or ("side" not in views and view == views[0]):
-            masters[view] = master   # --master is the side still, or the first view's when side is not planned
+        direction = forge_views.view_direction(view)
+        if direction in extra_masters:
+            masters[view] = load_master(extra_masters[direction])
+        elif view == ref_view:
+            masters[view] = master
         else:
             raise ValueError(f"the {view} view needs its own approved still: --view-master {view}=<master.json>")
         if masters[view].key != master.key:
@@ -1474,7 +1493,6 @@ def cmd_plan(args: argparse.Namespace) -> dict:
     style = args.style or master.style or FINISH_STYLE[finish]
     entries_spec = [(view, action) for view in views for action in actions]
     ref_action = "idle" if "idle" in actions else actions[0]
-    ref_view = "side" if "side" in views else views[0]
     ref_id = ref_action if ref_view == "side" else f"{ref_view}-{ref_action}"
     output = Path(args.output_dir)
     with forge_core.staged_output(output) as stage:
@@ -3339,9 +3357,10 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--output-dir", required=True, help="new set folder (refused if it exists)")
     pl.add_argument("--actions", default=",".join(DEFAULT_ACTIONS),
                     help=f"comma list from {', '.join(ACTION_PRESETS)} (default {','.join(DEFAULT_ACTIONS)})")
-    pl.add_argument("--views", default="side", help="comma list of side, front, back (default side)")
+    pl.add_argument("--views", default="side", help=f"comma list of {', '.join(VIEWS)} (default side)")
     pl.add_argument("--view-master", action="append", default=[], metavar="VIEW=FILE",
-                    help="master.json of another view (front or back); repeatable")
+                    help="master.json of another view, repeatable. --master supplies E (side), "
+                         "or the first view if E is absent.")
     pl.add_argument("--finish", choices=FINISHES, help="hd (full colour), pixel (one palette) or hibit (hi-bit pixel "
                                                        "art from flat lineless art); default: the master's finish, "
                                                        "else hd")
