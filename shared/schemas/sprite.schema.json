@@ -1225,7 +1225,7 @@
           "minLength": 1
         },
         "facing": {
-          "enum": ["left", "right", "front", "back", "none"]
+          "enum": ["left", "right", "front", "back", "none", "side", "S", "SE", "E", "NE", "N"]
         },
         "view": {
           "type": "string"

@@ -1137,14 +1137,14 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": {
-            "enum": ["side", "front", "back"]
+            "enum": ["side", "front", "back", "S", "SE", "E", "NE", "N"]
           }
         },
         "masters": {
           "type": "object",
           "minProperties": 1,
           "propertyNames": {
-            "enum": ["side", "front", "back"]
+            "enum": ["side", "front", "back", "S", "SE", "E", "NE", "N"]
           },
           "additionalProperties": {
             "type": "object",
@@ -1310,13 +1310,13 @@
             "properties": {
               "id": {
                 "type": "string",
-                "pattern": "^(?:(?:front|back)-)?[a-z]+$"
+                "pattern": "^(?:(?:front|back|S|SE|E|NE|N)-)?[a-z]+$"
               },
               "action": {
                 "enum": ["idle", "walk", "run", "attack", "jump", "hurt", "cast", "guard", "victory", "defeat"]
               },
               "view": {
-                "enum": ["side", "front", "back"]
+                "enum": ["side", "front", "back", "S", "SE", "E", "NE", "N"]
               },
               "kind": {
                 "enum": ["loop", "oneshot"]

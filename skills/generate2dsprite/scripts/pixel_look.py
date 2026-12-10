@@ -86,6 +86,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import forge_core  # noqa: E402  (this skill's vendored copies)
+import forge_views  # noqa: E402
 import forge_pixelgrid as pg  # noqa: E402
 
 TOOL_NAME = "pixel_look"
@@ -107,12 +108,19 @@ GROUNDS = (("near white", (236, 232, 224)), ("mid grey", (128, 128, 128)), ("nea
 KEYS = {"magenta": ((255, 0, 255), "magenta (#FF00FF)", "magenta or pink"),
         "green": ((0, 255, 0), "green (#00FF00)", "green"),
         "blue": ((0, 0, 255), "blue (#0000FF)", "pure blue")}
-VIEWS = {
+_LEGACY_VIEW_WORDS = {
     "side-right": "turned to a true side view, a profile, facing the viewer's right, standing upright: we see its right side",
     "side-left": "turned to a true side view, a profile, facing the viewer's left, standing upright: we see its left side",
     "back": "seen from behind, standing upright, facing away from the viewer",
     "front": "seen from the front, standing upright, facing the viewer",
 }
+VIEWS = (*forge_views.VIEW_CHOICES, "side-right", "side-left")
+
+
+def view_words(label: str) -> str:
+    if label in _LEGACY_VIEW_WORDS:
+        return _LEGACY_VIEW_WORDS[label]
+    return forge_views.DRAWN_VIEWS[forge_views.view_direction(label)].words
 
 
 class LookError(ValueError):
@@ -508,9 +516,9 @@ def view_prompt(view: str, details: Sequence[str], cell: int, key: str, outline:
 def cmd_ask_view(o: argparse.Namespace) -> dict:
     master = _sprite(o.master, "master")
     h, w = master.shape[:2]
-    words = o.view_words or VIEWS.get(o.view)
-    if not words:
-        raise LookError("give --view (one of: " + ", ".join(sorted(VIEWS)) + ") or --view-words")
+    if not o.view_words and o.view not in VIEWS:
+        raise LookError("give --view (one of: " + ", ".join(VIEWS) + ") or --view-words")
+    words = o.view_words or view_words(o.view)
     half = WIDE[0] // 2
     cell = o.cell or min(VIEW_CELL, (half - 40) // w, (WIDE[1] - 120) // h)
     if cell < MIN_CELL:
@@ -1231,7 +1239,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--output-dir", "--out-dir", required=True, help="new folder for the sprite and its files")
     v = sub.add_parser("ask-view", help="the reference and the prompt of 'a second figure: the same character in another view'")
     v.add_argument("--master", required=True, help="the master sprite (1x PNG)")
-    v.add_argument("--view", choices=sorted(VIEWS), help="the view")
+    v.add_argument("--view", type=lambda value: value.lower() if value.lower() in _LEGACY_VIEW_WORDS
+                   else forge_views.view_label(value), choices=VIEWS, help="the view")
     v.add_argument("--view-words", help="the view in your own words, instead of --view")
     v.add_argument("--detail", action="append", help="one thing that is seen in this view (which hand holds what, what the "
                                                      "cloak does); repeat")

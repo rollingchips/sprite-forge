@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import forge_core  # noqa: E402  (this skill's vendored copy)
+import forge_views  # noqa: E402
 import forge_matte  # noqa: E402
 
 TOOL_NAME = "prepare_i2v_input"
@@ -195,7 +196,7 @@ PIXEL_ACTIONS: dict[str, ActionTemplate] = {
         (5.6, 6.0, "settle back into exactly the starting pose, position and scale"))),
 }
 
-_FACING_WORDS = {"left": "screen left", "right": "screen right", "front": "the viewer", "back": "away from the viewer"}
+_FACING_WORDS = {"left": "screen left", "right": "screen right"}
 
 
 # --------------------------------------------------------------------------- argument parsing
@@ -462,7 +463,13 @@ def build_prompt(template: ActionTemplate, *, subject: str, facing: str | None, 
         template.role]
     facing_text = ""
     if facing:
-        facing_text = f" (facing {_FACING_WORDS.get(facing.strip().lower(), facing.strip())})"
+        facing = forge_views.reject_runtime_mirror(facing.strip())
+        direction = forge_views.view_direction(facing)
+        view = forge_views.DRAWN_VIEWS.get(direction)
+        if view:
+            facing_text = f" ({view.words})" if direction in ("SE", "NE") else f" (facing {view.facing})"
+        else:
+            facing_text = f" (facing {_FACING_WORDS.get(facing.lower(), facing)})"
     style = ("its hand-drawn pixel clusters and flat colours, with no smoothing, realistic shading or 3D redesign"
              if pixel_art else "its drawing style and texture, with no realistic 3D redesign")
     x0, y0, x1, y1 = region
@@ -687,6 +694,8 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
     rows = timeline(template, args.duration)
     region_text = f"x={region[0]}..{region[2] - 1}, y={region[1]}..{region[3] - 1}"
     if args.prompt_file:
+        if args.facing:
+            forge_views.reject_runtime_mirror(args.facing)
         custom = Path(args.prompt_file).read_text(encoding="utf-8-sig")
         prompt = fill_placeholders(custom, {
             "work_region": region_text, "canvas": f"{canvas[0]}x{canvas[1]}",
@@ -820,7 +829,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="take length in seconds the timeline is written for (default 6)")
     pp.add_argument("--subject", default="",
                     help="identity description, e.g. 'compact pixel-art knight with a red scarf'")
-    pp.add_argument("--facing", help="facing direction: left, right, front, back or free text")
+    pp.add_argument("--facing",
+                    help=f"facing direction: {', '.join(forge_views.VIEW_CHOICES)}, left, right or free text")
     pp.add_argument("--extra", help="extra action wording appended to the prompt")
     pp.add_argument("--prompt-file", help="custom prompt; {work_region} {root} {canvas} {key} {timeline} {duration} "
                                           "are filled in")
