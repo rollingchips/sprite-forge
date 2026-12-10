@@ -75,19 +75,21 @@ def test_strict_canvas_refuses_shrink(tmp_path):
     image.save(frames / "001.png")
     script = script_path("video2dsprite", "finish_frames")
     args = ["hd", "--frames", frames, "--canvas", "64x64", "--target-height", "70"]
-    strict = run_cli([script, *args, "--output-dir", tmp_path / "strict", "--strict-canvas"])
+    cli_options = {"timeout": 30, "env": {"OPENBLAS_NUM_THREADS": "1"}}
+    strict = run_cli([script, *args, "--output-dir", tmp_path / "strict", "--strict-canvas"], **cli_options)
     assert strict.returncode == 4, strict.stderr
     assert "70x70" in strict.stderr and "64x64" in strict.stderr
     assert not (tmp_path / "strict").exists()
-    legacy = run_cli([script, *args, "--output-dir", tmp_path / "legacy"])
+    legacy = run_cli([script, *args, "--output-dir", tmp_path / "legacy"], **cli_options)
     assert legacy.returncode == 0, legacy.stderr
     assert "canvas-fit" in legacy.stderr
     assert json.loads(legacy.stdout)["targetHeight"] < 70
 
 
 @pytest.mark.parametrize("repair", [True, False])
-def test_failed_finished_pixels_retake_with_prompt_fix(tmp_path, monkeypatch, repair):
+def test_failed_finished_pixels_retake_with_prompt_fix(tmp_path, monkeypatch, capsys, repair):
     ss = load_script("video2dsprite", "sprite_set")
+    finisher = load_script("video2dsprite", "finish_frames")
     palette = tmp_path / "palette.json"
     palette.write_text(json.dumps({"colors": ["#c81e28"]}), encoding="utf-8")
     library = ss.load_library()
@@ -111,6 +113,15 @@ def test_failed_finished_pixels_retake_with_prompt_fix(tmp_path, monkeypatch, re
     assert runner.plan["finish"]["canvas"] == [64, 64]
     assert runner.plan["generation"]["maxTakes"] == 3
     monkeypatch.delenv(ss.FINISH_ENV, raising=False)
+
+    def run_finisher(script, args, *, label):
+        assert script == script_path("video2dsprite", "finish_frames")
+        status = finisher.main([str(arg) for arg in args])
+        stdout, stderr = capsys.readouterr()
+        assert status == 0, stderr
+        return json.loads(stdout.splitlines()[-1]), stderr.splitlines()
+
+    monkeypatch.setattr(ss, "run_tool", run_finisher)
 
     def complete_stage(_ident, _record, out, *_args):
         out.mkdir()
