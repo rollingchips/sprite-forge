@@ -183,6 +183,14 @@ class FinishError(ValueError):
     """A user-facing refusal: one ``error: ...`` line, exit 1, nothing published."""
 
 
+class CanvasFitError(FinishError):
+    """A strict canvas misfit, reported by the CLI with exit 4."""
+
+    def __init__(self, width: float, height: float, canvas: tuple[int, int]):
+        super().__init__(f"canvas-fit: measured {width:.6g}x{height:.6g} px at the requested scale; "
+                         f"does not fit the {canvas[0]}x{canvas[1]} canvas with its margins and anchor")
+
+
 # --------------------------------------------------------------------------- small helpers
 
 def _natural_key(path: Path) -> list:
@@ -1128,7 +1136,7 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
                 pattern: str = "*.png", clip: str | None = None, character: str | None = None,
                 role: str | None = None, strict: bool = False, downscale: str | None = None,
                 contrast: float | None = None, saturation: float | None = None, outline: str | None = None,
-                canvas: Any = None, canvas_anchor: Any = None, colour_lock: Any = None,
+                canvas: Any = None, canvas_anchor: Any = None, strict_canvas: bool = False, colour_lock: Any = None,
                 lock_strength: float = 1.0, shade_gap: float | None = None,
                 coverage: float | None = None, progress: Any = _no_progress) -> dict[str, Any]:
     """Finish one registered clip into ``out_dir`` (new; staged, published only after QA).
@@ -1143,7 +1151,8 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
     the defaults are the bold finish. ``outline``: pixel selective (default), dark or none; hibit auto
     (default: a colour taken from the image), a #RRGGBB colour, selective, dark or none. Hibit only:
     ``coverage`` (a cell less covered is transparent, default 0.45). ``canvas`` (WxH) and
-    ``canvas_anchor`` (X,Y) put every frame on a fixed cell. ``colour_lock`` (hd and pixel: a keyed
+    ``canvas_anchor`` (X,Y) put every frame on a fixed cell. ``strict_canvas`` refuses to shrink art to fit.
+    ``colour_lock`` (hd and pixel: a keyed
     master image or "rest") locks the design colours (colour_lock.py). ``progress`` (a forge_core.Progress)
     hears the stages: load, palette (hibit), downscale (per frame), colour-lock, quantize, qa, publish.
     Returns the summary the CLI prints (paths, scale, palette colours, QA).
@@ -1204,6 +1213,8 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
         raise FinishError("the colour-lock strength must be 0..1")
     cell = parse_canvas(canvas)
     cell_anchor = parse_point(canvas_anchor)
+    if strict_canvas and cell is None:
+        raise FinishError("--strict-canvas needs --canvas WxH")
     if cell_anchor is not None and cell is None:
         raise FinishError("a canvas anchor needs a canvas (--canvas WxH)")
     if cell is not None and cell_anchor is not None and not (0 <= cell_anchor[0] <= cell[0]
@@ -1247,6 +1258,10 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
     if cell is not None:
         fitted = fit_scale(extents, plan.scale, cell, cell_anchor, outline_px + 1)
         if fitted < plan.scale * (1.0 - 1e-9):
+            if strict_canvas:
+                left, right, top, bottom = extents
+                raise CanvasFitError((left + right) * plan.scale + 2 * outline_px,
+                                     (top + bottom) * plan.scale + 2 * outline_px, cell)
             fitted *= 0.995
             checks.append(_check("canvas-fit", {"targetHeight": round(plan.target_height + 2 * outline_px, 3),
                                                 "fittedHeight": round(body.height * fitted + 2 * outline_px, 3)},
@@ -1301,6 +1316,8 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
                                                                 int(round(cell_anchor[1] * grid.factor)))
                 window, _, factor_needed = canvas_window(content, pin, size_cell, size_anchor)
                 if window is None:
+                    if strict_canvas:
+                        raise CanvasFitError(content[2] - content[0], content[3] - content[1], size_cell)
                     retry = factor_needed
                     break
             for store in (passed.small, passed.cleaned, passed.crisp, passed.plain):
@@ -2088,6 +2105,7 @@ def _common_finish_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--strict", action="store_true", help="treat QA warnings as failures (nothing published)")
     parser.add_argument("--canvas", help="fixed cell WIDTHxHEIGHT (1x output px) for every frame, such as 48x64; a clip "
                                          "too big for it is finished smaller (canvas-fit warning)")
+    parser.add_argument("--strict-canvas", action="store_true", help="exit 4 if the clip would shrink to fit --canvas")
     parser.add_argument("--canvas-anchor", help="X,Y of the anchor inside the --canvas cell (default: the centre "
                                                 "column, 1 px above the bottom edge, moved the least to fit)")
     parser.add_argument("--colour-lock", metavar="MASTER",
@@ -2232,7 +2250,8 @@ def cmd_finish(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         clip=args.clip, character=args.character, role=args.role, strict=args.strict,
         downscale=args.downscale if pixel else None, contrast=args.contrast if pixel else None,
         saturation=args.saturation if pixel else None, outline=args.outline if paletted else None,
-        canvas=args.canvas, canvas_anchor=args.canvas_anchor, colour_lock=args.colour_lock,
+        canvas=args.canvas, canvas_anchor=args.canvas_anchor, strict_canvas=args.strict_canvas,
+        colour_lock=args.colour_lock,
         lock_strength=args.lock_strength, shade_gap=args.shade_gap if pixel else None,
         coverage=args.coverage if args.mode == "hibit" else None, progress=progress)
     progress("done", None, None, f"finish QA {summary['status']}")
@@ -2258,6 +2277,10 @@ def _run(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         summary, status = args.func(args)
+    except CanvasFitError as error:
+        _progress_error(args, error)
+        print(forge_core.ascii_text(f"error: {error}"), file=sys.stderr)
+        return forge_core.EXIT_PUBLISHED_FAIL
     except FileExistsError as error:
         if not getattr(error, "filename", None):
             _progress_error(args, error)
@@ -2279,7 +2302,7 @@ def _progress_error(args: argparse.Namespace, error: BaseException) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2; refused input and failed QA exit 1 with ``error: ...`` (nothing published); a lineup
-    whose rules fail writes its report and exits 4 (forge_core.EXIT_PUBLISHED_FAIL); anything unexpected prints
+    whose rules fail writes its report and exits 4; a strict canvas misfit exits 4 without output. Unexpected errors print
     ``error: internal error (...)`` (D26, D27; forge_core.run_cli)."""
     return forge_core.run_cli(_run, argv)
 
