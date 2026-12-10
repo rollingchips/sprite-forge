@@ -48,7 +48,7 @@ def run_export(source, takes, out):
     (source / "set.json").write_text(json.dumps({"sets": takes}), encoding="utf-8")
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--set", str(source), "--out", str(out)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=30,
     )
 
 

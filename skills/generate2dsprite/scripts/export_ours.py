@@ -32,7 +32,9 @@ def is_number(value: object) -> bool:
 
 
 def read_takes(source: Path) -> list[tuple[dict, list[str], str]]:
-    metadata = forge_core.read_json(source / "set.json", strict=True)
+    path = source / "set.json"
+    require(path.is_file(), f"set metadata is missing or is not a regular file: {path}")
+    metadata = forge_core.read_json(path, strict=True)
     require(isinstance(metadata, dict), "set.json must be an object")
     sets = metadata.get("sets")
     require(isinstance(sets, list) and bool(sets), "set.json needs a non-empty sets array")
@@ -83,6 +85,7 @@ def load_frame(source: Path, relative: str, label: str) -> Image.Image:
     require(not Path(relative).is_absolute() and not PureWindowsPath(relative).drive
             and "\\" not in relative and path.is_relative_to(source),
             f"{label}: frame path must be relative to the set directory: {relative!r}")
+    require(path.is_file(), f"{label}: frame {relative!r} is missing or is not a regular file")
     try:
         image, _ = forge_core.load_rgba(path)
     except (OSError, ValueError, Image.DecompressionBombError) as error:
